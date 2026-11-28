@@ -17,7 +17,6 @@ vi.mock('../../../../src/app/ee/authentication/saml-authn/saml-client', () => ({
             lastName: 'User',
         }),
     }),
-    invalidateSamlClientCache: () => undefined,
 }))
 
 const PREFIXED_FRONTEND_URL = 'https://apps.customer.example.com/automation'

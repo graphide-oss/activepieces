@@ -20,6 +20,8 @@ const {
   toastMock,
   platformApiMock,
   emailDomainApiMock,
+  ssoProviderApiMock,
+  providerState,
   domainState,
   platformState,
   refetchMock,
@@ -42,6 +44,13 @@ const {
       verify: vi.fn(),
       remove: vi.fn(),
     },
+    ssoProviderApiMock: {
+      list: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+      remove: vi.fn(),
+    },
+    providerState: { current: null as unknown[] | null },
     domainState: { current: [] as unknown[] },
     platformState: state,
     refetchMock: vi.fn(async () => undefined),
@@ -71,6 +80,10 @@ vi.mock('@/api/platforms-api', () => ({ platformApi: platformApiMock }));
 
 vi.mock('@/features/platform-admin/api/email-domain-api', () => ({
   emailDomainApi: emailDomainApiMock,
+}));
+
+vi.mock('@/features/platform-admin/api/sso-provider-api', () => ({
+  ssoProviderApi: ssoProviderApiMock,
 }));
 
 vi.mock('@/hooks/platform-hooks', () => ({
@@ -214,11 +227,24 @@ const otherVerifiedDomain = {
 
 const samlConfig = { idpMetadata: '<xml />', idpCertificate: 'cert' };
 
+const enabledProvider = {
+  id: 'provider-1',
+  created: '2026-10-14T00:00:00.000Z',
+  updated: '2026-10-14T00:00:00.000Z',
+  platformId: 'platform-1',
+  protocol: 'SAML',
+  status: 'ENABLED',
+};
+
+const disabledProvider = { ...enabledProvider, status: 'DISABLED' };
+
 describe('SSOPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     platformApiMock.update.mockResolvedValue(undefined);
     mockEmailDomainApi();
+    mockSsoProviderApi();
+    setProviders(null);
     setDomains([]);
     setPlatform({});
     flagState.edition = 'ee';
@@ -403,26 +429,39 @@ describe('SSOPage', () => {
     click(menuItem('Remove domain'));
     const dialog = screen.getByRole('dialog');
     expect(
-      within(dialog).getByText(
-        'Remove acme.com and delete your SAML connection?',
-      ),
+      within(dialog).getByText('Remove acme.com and turn off single sign-on?'),
     ).toBeDefined();
-    expect(
-      within(dialog).getByText(
-        'This disables single sign-on and deletes its SAML connection.',
-      ),
-    ).toBeDefined();
-    expect(findButton('Remove domain and disable SAML', dialog)?.disabled).toBe(
-      true,
-    );
+    expect(within(dialog).getByText('domainRemoveTurnsSamlOff')).toBeDefined();
+    expect(findButton('Remove and turn off', dialog)?.disabled).toBe(true);
     typeToConfirm(dialog, 'acme.com');
-    click(findButton('Remove domain and disable SAML', dialog));
+    click(findButton('Remove and turn off', dialog));
 
     await waitFor(() =>
       expect(emailDomainApiMock.remove).toHaveBeenCalledWith('domain-1'),
     );
     expect(emailDomainApiMock.remove).toHaveBeenCalledTimes(1);
     expect(platformApiMock.update).not.toHaveBeenCalled();
+  });
+
+  it('shows single sign-on off right after removing the last domain turns it off', async () => {
+    setDomains([verifiedDomain]);
+    setPlatform({ federatedAuthProviders: { saml: samlConfig } });
+    setProviders([enabledProvider]);
+    emailDomainApiMock.remove.mockImplementation(async () => {
+      setDomains([]);
+      setProviders([{ ...enabledProvider, status: 'DISABLED' }]);
+    });
+    await mount();
+    expect(samlSwitch().getAttribute('aria-checked')).toBe('true');
+
+    click(menuItem('Remove domain'));
+    const dialog = screen.getByRole('dialog');
+    typeToConfirm(dialog, 'acme.com');
+    click(findButton('Remove and turn off', dialog));
+
+    await waitFor(() =>
+      expect(samlSwitch().getAttribute('aria-checked')).toBe('false'),
+    );
   });
 
   it('warns that no other sign-in method is on before removing a domain with SAML connected', async () => {
@@ -456,9 +495,7 @@ describe('SSOPage', () => {
     expect(
       within(dialog).queryByLabelText('Type acme.com to confirm'),
     ).toBeNull();
-    expect(findButton('Remove domain and disable SAML', dialog)?.disabled).toBe(
-      true,
-    );
+    expect(findButton('Remove and turn off', dialog)?.disabled).toBe(true);
   });
 
   it('does not warn about other sign-in methods while Google sign-in is on', async () => {
@@ -522,13 +559,39 @@ describe('SSOPage', () => {
 
     click(menuItem('Remove domain'));
     typeToConfirm(screen.getByRole('dialog'), 'acme.com');
-    click(
-      findButton('Remove domain and disable SAML', screen.getByRole('dialog')),
-    );
+    click(findButton('Remove and turn off', screen.getByRole('dialog')));
 
     await waitFor(() =>
       expect(toastMock.error).toHaveBeenCalledWith('Request failed'),
     );
+  });
+
+  it('on self-hosted, says single sign-on can be turned back on when the last domain goes while SAML is set up but off', async () => {
+    setDomains([verifiedDomain]);
+    setProviders([{ ...enabledProvider, status: 'DISABLED' }]);
+    await mount();
+
+    click(menuItem('Remove domain'));
+
+    expect(
+      within(screen.getByRole('dialog')).getByText(
+        "To turn single sign-on back on, you'll need to verify a domain again with a new DNS record.",
+      ),
+    ).toBeDefined();
+  });
+
+  it('on self-hosted, only mentions the DNS record when other domains remain while SAML is set up but off', async () => {
+    setDomains([verifiedDomain, otherVerifiedDomain]);
+    setProviders([{ ...enabledProvider, status: 'DISABLED' }]);
+    await mount();
+
+    click(menuItem('Remove domain'));
+
+    expect(
+      within(screen.getByRole('dialog')).getByText(
+        "To verify acme.com again, you'll need a new DNS record.",
+      ),
+    ).toBeDefined();
   });
 
   it('removes a domain that has no SAML connection', async () => {
@@ -560,12 +623,10 @@ describe('SSOPage', () => {
     click(menuItem('Remove domain'));
     const dialog = screen.getByRole('dialog');
     expect(within(dialog).getByText('Remove acme.com?')).toBeDefined();
-    expect(within(dialog).getByText('domainRemoveLosesSso')).toBeDefined();
     expect(
-      within(dialog).getByText(
-        'People at acme.com stop following your sign-in rules. Single sign-on stays on for your other verified domains.',
-      ),
+      within(dialog).getByText('domainRemoveLeavesSignInRules'),
     ).toBeDefined();
+    expect(within(dialog).queryByRole('alert')).toBeNull();
   });
 
   it('on self-hosted, says single sign-on stays on when other domains remain', async () => {
@@ -575,7 +636,9 @@ describe('SSOPage', () => {
 
     click(menuItem('Remove domain'));
     const dialog = screen.getByRole('dialog');
-    expect(within(dialog).queryByText('domainRemoveLosesSso')).toBeNull();
+    expect(
+      within(dialog).queryByText('domainRemoveLeavesSignInRules'),
+    ).toBeNull();
     expect(
       within(dialog).getByText(
         "Single sign-on stays on. To verify acme.com again, you'll need a new DNS record.",
@@ -590,20 +653,190 @@ describe('SSOPage', () => {
 
     click(menuItem('Remove domain'));
     const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByText('domainRemoveLosesSso')).toBeDefined();
+    expect(within(dialog).getByText('domainRemoveTurnsSamlOff')).toBeDefined();
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+  });
+
+  it('shows a connected SAML provider as Manage with its switch on', async () => {
+    setPlatform({ federatedAuthProviders: { saml: samlConfig } });
+    await mount();
+
+    expect(samlSwitch().getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('link', { name: 'Manage' })).toBeDefined();
+  });
+
+  it('shows single sign-on on with its switch locked when the provider fails to load', async () => {
+    setPlatform({ federatedAuthProviders: { saml: samlConfig } });
+    ssoProviderApiMock.list.mockRejectedValue(new Error('network'));
+    await mount();
+
+    expect(samlSwitch().getAttribute('aria-checked')).toBe('true');
+    expect(samlSwitch().hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('link', { name: 'Manage' })).toBeDefined();
+  });
+
+  it('shows no SAML switch before single sign-on is set up', async () => {
+    await mount();
+
+    expect(screen.queryByRole('switch', { name: 'Single sign-on' })).toBeNull();
+  });
+
+  it('counts domains instead of listing them when more than two are verified', async () => {
+    setDomains([
+      verifiedDomain,
+      otherVerifiedDomain,
+      { ...verifiedDomain, id: 'domain-3', domain: 'acme.de' },
+    ]);
+    setPlatform({ federatedAuthProviders: { saml: samlConfig } });
+    await mount();
+
+    click(samlSwitch());
+
     expect(
-      within(dialog).getByText(
-        'This disables single sign-on and deletes its SAML connection.',
+      within(screen.getByRole('dialog')).getByText(
+        'samlWhoLosesSsoOnDomains The SAML setup is kept, so you can turn it back on.',
       ),
     ).toBeDefined();
   });
 
-  it('shows a connected SAML provider as Manage', async () => {
+  it('on Cloud, still shows single sign-on as set up when the plan no longer includes it', async () => {
+    flagState.edition = 'cloud';
+    setDomains([verifiedDomain]);
+    setPlatform({
+      plan: { ssoEnabled: false, multipleEmailDomainsEnabled: false },
+      federatedAuthProviders: { saml: samlConfig },
+    });
+    await mount();
+
+    expect(samlSwitch().getAttribute('aria-checked')).toBe('true');
+    expect(samlSwitch().hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('Manage')).toBeDefined();
+    expect(
+      screen.queryByText('Verify a domain to turn single sign-on on.'),
+    ).toBeNull();
+    expect(screen.queryByText('Verify your domain to unlock')).toBeNull();
+  });
+
+  it('shows the domains card as locked when the plan does not include single sign-on', async () => {
+    flagState.edition = 'cloud';
+    setPlatform({
+      plan: { ssoEnabled: false, multipleEmailDomainsEnabled: false },
+    });
+    await mount();
+
+    expect(
+      screen.getByText('Domains are part of single sign-on'),
+    ).toBeDefined();
+    expect(
+      screen.getByText(
+        'Your domains show here once your plan includes single sign-on.',
+      ),
+    ).toBeDefined();
+    expect(screen.queryByText('No domain verified')).toBeNull();
+  });
+
+  it('closes the dialog and reloads when the server refuses a single sign-on change', async () => {
+    setDomains([verifiedDomain]);
+    setPlatform({ federatedAuthProviders: { saml: samlConfig } });
+    await mount();
+    ssoProviderApiMock.update.mockRejectedValue(
+      new Error('Verify a domain before you turn on single sign-on.'),
+    );
+    const listCallsBefore = ssoProviderApiMock.list.mock.calls.length;
+    const domainCallsBefore = emailDomainApiMock.list.mock.calls.length;
+
+    click(samlSwitch());
+    click(findButton('Turn off', screen.getByRole('dialog')));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(toastMock.error).toHaveBeenCalledWith(
+      'Verify a domain before you turn on single sign-on.',
+    );
+    await waitFor(() =>
+      expect(ssoProviderApiMock.list.mock.calls.length).toBeGreaterThan(
+        listCallsBefore,
+      ),
+    );
+    expect(emailDomainApiMock.list.mock.calls.length).toBeGreaterThan(
+      domainCallsBefore,
+    );
+  });
+
+  it('turns single sign-on off after confirming and keeps its setup', async () => {
+    setDomains([{ ...verifiedDomain, peopleCount: 3 }]);
     setPlatform({ federatedAuthProviders: { saml: samlConfig } });
     await mount();
 
-    expect(screen.getByText('Connected')).toBeDefined();
-    expect(findButton('Manage')).toBeDefined();
+    click(samlSwitch());
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText('Turn off single sign-on?')).toBeDefined();
+    expect(
+      within(dialog).getByText(
+        'samlWhoLosesSso The SAML setup is kept, so you can turn it back on.',
+      ),
+    ).toBeDefined();
+    click(findButton('Turn off', dialog));
+
+    await waitFor(() =>
+      expect(ssoProviderApiMock.update).toHaveBeenCalledWith({
+        id: 'provider-1',
+        request: {
+          status: 'DISABLED',
+        },
+      }),
+    );
+    expect(ssoProviderApiMock.remove).not.toHaveBeenCalled();
+    expect(platformApiMock.update).not.toHaveBeenCalled();
+  });
+
+  it('turns single sign-on back on from its switch', async () => {
+    setDomains([verifiedDomain]);
+    setProviders([disabledProvider]);
+    await mount();
+
+    expect(samlSwitch().getAttribute('aria-checked')).toBe('false');
+    click(samlSwitch());
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText('Turn on single sign-on?')).toBeDefined();
+    click(findButton('Turn on', dialog));
+
+    await waitFor(() =>
+      expect(ssoProviderApiMock.update).toHaveBeenCalledWith({
+        id: 'provider-1',
+        request: {
+          status: 'ENABLED',
+        },
+      }),
+    );
+  });
+
+  it('blocks turning single sign-on off when it is the only working sign-in method', async () => {
+    setDomains([verifiedDomain]);
+    setPlatform({
+      federatedAuthProviders: { saml: samlConfig },
+      emailAuthEnabled: false,
+    });
+    await mount();
+
+    click(samlSwitch());
+    const dialog = screen.getByRole('dialog');
+
+    expect(
+      within(dialog).getByText(
+        "You can't turn this off while it's the only way to sign in. Turn on another sign-in method first.",
+      ),
+    ).toBeDefined();
+    expect(findButton('Turn off', dialog)?.disabled).toBe(true);
+  });
+
+  it('keeps a turned-off single sign-on off until a domain is verified', async () => {
+    setProviders([disabledProvider]);
+    await mount();
+
+    expect(samlSwitch().hasAttribute('disabled')).toBe(true);
+    expect(
+      screen.getByText('Verify a domain to turn single sign-on on.'),
+    ).toBeDefined();
   });
 
   it('asks before turning Google off and email on, then sends the same requests as before', async () => {
@@ -843,7 +1076,11 @@ describe('SSOPage', () => {
 
   it('names every verified domain on Cloud', async () => {
     flagState.edition = 'cloud';
-    setDomains([verifiedDomain, otherVerifiedDomain, { ...pendingDomain, id: 'domain-3', domain: 'later.com' }]);
+    setDomains([
+      verifiedDomain,
+      otherVerifiedDomain,
+      { ...pendingDomain, id: 'domain-3', domain: 'later.com' },
+    ]);
     await mount();
 
     expect(
@@ -906,9 +1143,7 @@ describe('SSOPage', () => {
     click(menuItem('Remove domain'));
 
     expect(
-      within(screen.getByRole('dialog')).getByText(
-        "Single sign-on will stop working, and you'll lose control of how people at acme.com sign in until you verify it again with a new DNS record.",
-      ),
+      within(screen.getByRole('dialog')).getByText('domainRemoveTurnsSamlOff'),
     ).toBeDefined();
   });
 
@@ -935,6 +1170,35 @@ describe('SSOPage', () => {
 
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(platformApiMock.update).not.toHaveBeenCalled();
+  });
+
+  it('on Cloud, names the verified domains when Google sign-in is turned off', async () => {
+    flagState.edition = 'cloud';
+    setDomains([verifiedDomain]);
+    setPlatform({ googleAuthEnabled: true });
+    await mount();
+
+    click(screen.getByRole('switch', { name: 'Continue with Google' }));
+
+    expect(
+      within(screen.getByRole('dialog')).getByText(
+        'People with @acme.com emails can no longer sign in with Google.',
+      ),
+    ).toBeDefined();
+  });
+
+  it('on self-hosted, says everyone loses Google sign-in when it is turned off', async () => {
+    setDomains([verifiedDomain]);
+    setPlatform({ googleAuthEnabled: true });
+    await mount();
+
+    click(screen.getByRole('switch', { name: 'Continue with Google' }));
+
+    expect(
+      within(screen.getByRole('dialog')).getByText(
+        'People can no longer sign in with Google.',
+      ),
+    ).toBeDefined();
   });
 
   it('says on self-hosted that allowed domains also limit who can join', async () => {
@@ -1107,6 +1371,8 @@ describe('SamlSetupPage', () => {
     vi.clearAllMocks();
     platformApiMock.update.mockResolvedValue(undefined);
     mockEmailDomainApi();
+    mockSsoProviderApi();
+    setProviders(null);
     setDomains([]);
     setPlatform({});
     flagState.edition = 'ee';
@@ -1121,46 +1387,68 @@ describe('SamlSetupPage', () => {
     ).toBe('/platform/sso/saml');
   });
 
-  it('saves the SAML connection with the same request as before and returns to Authentication', async () => {
+  it('saves a new SAML connection through the SSO provider API and returns to Authentication', async () => {
     setDomains([verifiedDomain]);
     setPlatform({
       id: 'platform-1',
     });
     await mountSetupPage();
 
-    fireEvent.change(screen.getByLabelText('IDP Metadata'), {
+    fireEvent.change(screen.getByLabelText('Identity provider metadata'), {
       target: { value: '<xml />' },
     });
-    fireEvent.change(screen.getByLabelText('IDP Certificate'), {
+    fireEvent.change(screen.getByLabelText('Identity provider certificate'), {
       target: { value: 'cert' },
     });
     await waitFor(() => expect(findButton('Save')?.disabled).toBe(false));
     click(findButton('Save'));
 
     await waitFor(() =>
-      expect(platformApiMock.update).toHaveBeenCalledWith(
-        {
-          federatedAuthProviders: {
-            saml: { idpMetadata: '<xml />', idpCertificate: 'cert' },
-          },
-        },
-        'platform-1',
-      ),
+      expect(ssoProviderApiMock.create).toHaveBeenCalledWith({
+        protocol: 'SAML',
+        config: { idpMetadata: '<xml />', idpCertificate: 'cert' },
+      }),
     );
     expect(await screen.findByText('authentication page')).toBeDefined();
   });
 
+  it('saves a new setup for a turned-off single sign-on without turning it on', async () => {
+    setDomains([verifiedDomain]);
+    setProviders([disabledProvider]);
+    await mountSetupPage();
+
+    fireEvent.change(screen.getByLabelText('Identity provider metadata'), {
+      target: { value: '<xml />' },
+    });
+    fireEvent.change(screen.getByLabelText('Identity provider certificate'), {
+      target: { value: 'cert' },
+    });
+    await waitFor(() => expect(findButton('Save')?.disabled).toBe(false));
+    click(findButton('Save'));
+
+    await waitFor(() =>
+      expect(ssoProviderApiMock.update).toHaveBeenCalledWith({
+        id: 'provider-1',
+        request: { config: { idpMetadata: '<xml />', idpCertificate: 'cert' } },
+      }),
+    );
+    expect(toastMock.success).toHaveBeenCalledWith(
+      'Single sign-on setup saved. It stays off until you turn it on.',
+      { duration: 3000 },
+    );
+  });
+
   it('shows the server error when saving the SAML connection fails', async () => {
-    platformApiMock.update.mockRejectedValue(
-      new Error('SSO domain must be verified before configuring SAML'),
+    ssoProviderApiMock.create.mockRejectedValue(
+      new Error('Verify a domain before you turn on single sign-on.'),
     );
     setDomains([verifiedDomain]);
     await mountSetupPage();
 
-    fireEvent.change(screen.getByLabelText('IDP Metadata'), {
+    fireEvent.change(screen.getByLabelText('Identity provider metadata'), {
       target: { value: '<xml />' },
     });
-    fireEvent.change(screen.getByLabelText('IDP Certificate'), {
+    fireEvent.change(screen.getByLabelText('Identity provider certificate'), {
       target: { value: 'cert' },
     });
     await waitFor(() => expect(findButton('Save')?.disabled).toBe(false));
@@ -1168,12 +1456,26 @@ describe('SamlSetupPage', () => {
 
     expect(
       await screen.findByText(
-        'SSO domain must be verified before configuring SAML',
+        'Verify a domain before you turn on single sign-on.',
       ),
     ).toBeDefined();
   });
 
-  it('offers Disable on the SAML step only, and disables after confirming', async () => {
+  it('says no one is affected when removing a setup that is already off', async () => {
+    setDomains([verifiedDomain]);
+    setProviders([{ ...enabledProvider, status: 'DISABLED' }]);
+    await mountSetupPage();
+
+    click(findButton('Delete'));
+
+    expect(
+      within(screen.getByRole('dialog')).getByText(
+        'Single sign-on is already off, so no one has to change how they sign in.',
+      ),
+    ).toBeDefined();
+  });
+
+  it('offers Delete on the SAML step only, and deletes the setup after confirming', async () => {
     setDomains([verifiedDomain]);
     setPlatform({
       id: 'platform-1',
@@ -1186,51 +1488,52 @@ describe('SamlSetupPage', () => {
         .getByRole('button', { name: '2 SAML 2.0' })
         .getAttribute('aria-current'),
     ).toBe('step');
-    expect(screen.getByText('Disable single sign-on')).toBeDefined();
-    click(findButton('1SSO Domain'));
-    expect(screen.queryByText('Disable single sign-on')).toBeNull();
+    expect(screen.getByText('Delete SAML setup')).toBeDefined();
+    click(findButton('1Domain'));
+    expect(screen.queryByText('Delete SAML setup')).toBeNull();
     click(findButton('2SAML 2.0'));
-    click(findButton('Disable'));
-    expect(platformApiMock.update).not.toHaveBeenCalled();
+    click(findButton('Delete'));
+    expect(ssoProviderApiMock.remove).not.toHaveBeenCalled();
     const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByText('Disable single sign-on?')).toBeDefined();
-    expect(findButton('Disable', dialog)?.disabled).toBe(true);
-    fireEvent.change(within(dialog).getByLabelText('Type disable to confirm'), {
-      target: { value: 'Disable' },
+    expect(within(dialog).getByText('Delete SAML setup?')).toBeDefined();
+    expect(within(dialog).getByText('samlWhoLosesSso')).toBeDefined();
+    expect(findButton('Delete', dialog)?.disabled).toBe(true);
+    fireEvent.change(within(dialog).getByLabelText('Type delete to confirm'), {
+      target: { value: 'Delete' },
     });
-    expect(findButton('Disable', dialog)?.disabled).toBe(true);
-    fireEvent.change(within(dialog).getByLabelText('Type disable to confirm'), {
-      target: { value: 'disable' },
+    expect(findButton('Delete', dialog)?.disabled).toBe(true);
+    fireEvent.change(within(dialog).getByLabelText('Type delete to confirm'), {
+      target: { value: 'delete' },
     });
-    click(findButton('Disable', dialog));
+    click(findButton('Delete', dialog));
 
     await waitFor(() =>
-      expect(platformApiMock.update).toHaveBeenCalledWith(
-        { federatedAuthProviders: { saml: null } },
-        'platform-1',
-      ),
+      expect(ssoProviderApiMock.remove).toHaveBeenCalledWith({
+        id: 'provider-1',
+      }),
     );
+    expect(platformApiMock.update).not.toHaveBeenCalled();
     expect(await screen.findByText('authentication page')).toBeDefined();
   });
 
-  it('clears the typed confirmation when the Disable dialog is cancelled', async () => {
+  it('clears the typed confirmation when the Delete dialog is cancelled', async () => {
     setDomains([verifiedDomain]);
     setPlatform({
       federatedAuthProviders: { saml: samlConfig },
     });
     await mountSetupPage();
 
-    click(findButton('Disable'));
-    typeToConfirm(screen.getByRole('dialog'), 'disable');
+    click(findButton('Delete'));
+    typeToConfirm(screen.getByRole('dialog'), 'delete');
     click(findButton('Cancel', screen.getByRole('dialog')));
-    click(findButton('Disable'));
+    click(findButton('Delete'));
 
-    expect(findButton('Disable', screen.getByRole('dialog'))?.disabled).toBe(
+    expect(findButton('Delete', screen.getByRole('dialog'))?.disabled).toBe(
       true,
     );
   });
 
-  it('blocks disabling single sign-on when it is the only working sign-in method', async () => {
+  it('blocks removing single sign-on when it is the only working sign-in method', async () => {
     setDomains([verifiedDomain]);
     setPlatform({
       federatedAuthProviders: { saml: samlConfig },
@@ -1238,20 +1541,21 @@ describe('SamlSetupPage', () => {
     });
     await mountSetupPage();
 
-    click(findButton('Disable'));
+    click(findButton('Delete'));
     const dialog = screen.getByRole('dialog');
 
     expect(
-      within(dialog).queryByLabelText('Type disable to confirm'),
+      within(dialog).queryByLabelText('Type delete to confirm'),
     ).toBeNull();
-    expect(findButton('Disable', dialog)?.disabled).toBe(true);
+    expect(findButton('Delete', dialog)?.disabled).toBe(true);
   });
-  it('shows no Disable when SAML is not connected', async () => {
+
+  it('shows no Delete when single sign-on is not set up', async () => {
     setDomains([verifiedDomain]);
     await mountSetupPage();
 
-    expect(findButton('Disable')).toBeUndefined();
-    expect(screen.queryByText('Disable single sign-on')).toBeNull();
+    expect(findButton('Delete')).toBeUndefined();
+    expect(screen.queryByText('Delete SAML setup')).toBeNull();
   });
 
   it('shows the domain read-only on the first step', async () => {
@@ -1320,10 +1624,10 @@ describe('SamlSetupPage', () => {
     setDomains([verifiedDomain]);
     await mountSetupPage();
 
-    click(findButton('1SSO Domain'));
+    click(findButton('1Domain'));
     expect(
       screen
-        .getByRole('button', { name: '1 SSO Domain' })
+        .getByRole('button', { name: '1 Domain' })
         .getAttribute('aria-current'),
     ).toBe('step');
     click(findButton('2SAML 2.0'));
@@ -1346,7 +1650,7 @@ describe('SamlSetupPage', () => {
     setDomains([verifiedDomain]);
     await mountSetupPage();
 
-    const metadata = screen.getByLabelText('IDP Metadata');
+    const metadata = screen.getByLabelText('Identity provider metadata');
     fireEvent.change(metadata, { target: { value: 'x' } });
     fireEvent.change(metadata, { target: { value: '' } });
 
@@ -1368,7 +1672,7 @@ describe('SamlSetupPage', () => {
   it('keeps the typed SAML values when a later refresh of the domains fails', async () => {
     setDomains([verifiedDomain]);
     const client = await mountSetupPage();
-    fireEvent.change(screen.getByLabelText('IDP Metadata'), {
+    fireEvent.change(screen.getByLabelText('Identity provider metadata'), {
       target: { value: '<xml />' },
     });
 
@@ -1381,7 +1685,8 @@ describe('SamlSetupPage', () => {
     expect(client.getQueryState(['email-domains'])?.status).toBe('error');
     expect(screen.queryByText('Trouble loading domains')).toBeNull();
     expect(
-      screen.getByLabelText<HTMLTextAreaElement>('IDP Metadata').value,
+      screen.getByLabelText<HTMLTextAreaElement>('Identity provider metadata')
+        .value,
     ).toBe('<xml />');
   });
 
@@ -1393,14 +1698,20 @@ describe('SamlSetupPage', () => {
     await mountSetupPage();
 
     expect(
-      screen.getByText('To change the connection, paste both values again.'),
+      screen.getByText(
+        'To change the identity provider, paste both values again.',
+      ),
     ).toBeDefined();
 
     expect(
-      screen.getByLabelText('IDP Metadata').getAttribute('placeholder'),
+      screen
+        .getByLabelText('Identity provider metadata')
+        .getAttribute('placeholder'),
     ).toBe('Saved. Paste new metadata to replace it.');
     expect(
-      screen.getByLabelText('IDP Certificate').getAttribute('placeholder'),
+      screen
+        .getByLabelText('Identity provider certificate')
+        .getAttribute('placeholder'),
     ).toBe('Saved. Paste a new certificate to replace it.');
   });
 });
@@ -1423,6 +1734,28 @@ function mockEmailDomainApi() {
   emailDomainApiMock.add.mockResolvedValue(pendingDomain);
   emailDomainApiMock.verify.mockResolvedValue(pendingDomain);
   emailDomainApiMock.remove.mockResolvedValue(undefined);
+}
+
+function mockSsoProviderApi() {
+  ssoProviderApiMock.list.mockImplementation(async () => {
+    if (providerState.current !== null) {
+      return providerState.current;
+    }
+    const federatedAuthProviders = platformState.current
+      .federatedAuthProviders as { saml?: unknown } | undefined;
+    return federatedAuthProviders?.saml ? [enabledProvider] : [];
+  });
+  ssoProviderApiMock.create.mockResolvedValue(enabledProvider);
+  ssoProviderApiMock.update.mockResolvedValue(enabledProvider);
+  ssoProviderApiMock.remove.mockResolvedValue(undefined);
+}
+
+function setProviders(providers: unknown[] | null) {
+  providerState.current = providers;
+}
+
+function samlSwitch() {
+  return screen.getByRole('switch', { name: 'Single sign-on' });
 }
 
 function setDomains(domains: unknown[]) {
