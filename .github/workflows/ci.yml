@@ -72,7 +72,7 @@ jobs:
           echo "packages=$PACKAGES"
 
   lint:
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     needs: changes
     if: needs.changes.outputs.all == 'true' || needs.changes.outputs.packages != '[]'
     steps:
@@ -103,9 +103,11 @@ jobs:
 
   web-build-test:
     name: build-test (web)
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     needs: changes
     if: needs.changes.outputs.all == 'true' || contains(needs.changes.outputs.packages, '"web"')
+    env:
+      NODE_OPTIONS: "--max-old-space-size=8192"
     steps:
       - uses: actions/checkout@v5
 
@@ -116,15 +118,25 @@ jobs:
           turbo-s3-access-key-id: ${{ secrets.TURBO_CACHE_S3_ACCESS_KEY_ID }}
           turbo-s3-secret-access-key: ${{ secrets.TURBO_CACHE_S3_SECRET_ACCESS_KEY }}
 
+      - name: Cache web incremental typecheck state
+        uses: actions/cache@v4
+        with:
+          path: |
+            packages/web/.tsbuildinfo.app
+            packages/web/.tsbuildinfo.spec
+          key: ${{ runner.os }}-web-tsc-${{ hashFiles('bun.lock', 'packages/web/tsconfig*.json', 'packages/web/src/**', 'packages/web/test/**', 'packages/core/**/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-web-tsc-
+
       - name: Typecheck, build and test web
         run: |
           set -euo pipefail
           WORKERS=$(nproc)
           if [ "$WORKERS" -gt 16 ]; then WORKERS=16; fi
           npx turbo run build --filter=web^... --concurrency=100%
-          (cd packages/web && npx tsc --noEmit -p tsconfig.app.json) &
+          (cd packages/web && npx tsc --noEmit -p tsconfig.app.json --incremental --tsBuildInfoFile .tsbuildinfo.app) &
           PID_TSC_APP=$!
-          (cd packages/web && npx tsc --noEmit -p tsconfig.spec.json) &
+          (cd packages/web && npx tsc --noEmit -p tsconfig.spec.json --incremental --tsBuildInfoFile .tsbuildinfo.spec) &
           PID_TSC_SPEC=$!
           (cd packages/web && npx vite build) &
           PID_BUILD=$!
@@ -193,44 +205,44 @@ jobs:
           if ! git rev-parse --verify "origin/$BASE" >/dev/null 2>&1; then
             git fetch --no-tags --depth=50 origin "$BASE"
           fi
-          npx tsx tools/scripts/check-migration-rollback.ts
+          GITHUB_BASE_REF="$BASE" npx tsx tools/scripts/check-migration-rollback.ts
 
   # The api e2e tests import the worker's source, and the worker resolves @activepieces/sandbox
   # through its built dist, so the api jobs build worker too and also run when worker is affected.
   api-tests:
     name: api (${{ matrix.name }})
-    runs-on: graphide-linux-x64-32
+    runs-on: ${{ matrix.runner }}
     needs: changes
     if: needs.changes.outputs.all == 'true' || contains(needs.changes.outputs.packages, '"api"') || contains(needs.changes.outputs.packages, '"worker"')
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: ce 1/2
-            mode: integration
+          - name: ce
+            runner: graphide-linux-x64-32
+            mode: ce-integration
             edition: ce
             suite: test/integration/ce
-            shard: 1/2
-          - name: ce 2/2
-            mode: integration
+          - name: ce e2e
+            runner: graphide-linux-x64-16
+            mode: ce-e2e
             edition: ce
-            suite: test/integration/ce
-            shard: 2/2
+            suite: test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts
           - name: cloud
+            runner: graphide-linux-x64-32
             mode: integration
             edition: cloud
             suite: test/integration/cloud
-            shard: ""
           - name: ee
+            runner: graphide-linux-x64-16
             mode: integration
             edition: ee
             suite: test/integration/ee
-            shard: ""
           - name: unit, migrations
+            runner: graphide-linux-x64-16
             mode: unit-migrations
             edition: ""
             suite: test/unit
-            shard: ""
     services:
       redis:
         image: redis:7-alpine
@@ -256,8 +268,68 @@ jobs:
           turbo-s3-access-key-id: ${{ secrets.TURBO_CACHE_S3_ACCESS_KEY_ID }}
           turbo-s3-secret-access-key: ${{ secrets.TURBO_CACHE_S3_SECRET_ACCESS_KEY }}
 
+      - name: Cache api and worker incremental build
+        uses: actions/cache@v4
+        with:
+          path: |
+            packages/server/api/.tsbuildinfo
+            packages/server/api/dist
+            packages/server/worker/.tsbuildinfo
+            packages/server/worker/dist
+          key: ${{ runner.os }}-api-worker-tsc-${{ hashFiles('bun.lock', 'packages/server/api/src/**', 'packages/server/worker/src/**', 'packages/server/utils/src/**', 'packages/server/sandbox/src/**', 'packages/core/**/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-api-worker-tsc-
+
       - name: Build api and worker
-        run: npx turbo run build --filter=api --filter=worker --concurrency=100%
+        run: |
+          set -euo pipefail
+          npx turbo run build --filter=api^... --filter=worker^... --concurrency=100%
+          (cd packages/server/api && npx tsc -p tsconfig.app.json --incremental --tsBuildInfoFile .tsbuildinfo) &
+          PID_API=$!
+          (cd packages/server/worker && npx tsc -p tsconfig.lib.json --incremental --tsBuildInfoFile .tsbuildinfo) &
+          PID_WORKER=$!
+          STATUS=0
+          wait "$PID_API" || STATUS=1
+          wait "$PID_WORKER" || STATUS=1
+          exit "$STATUS"
+
+      - name: Run CE integration suite (non-E2E files)
+        if: matrix.mode == 'ce-integration'
+        working-directory: packages/server/api
+        run: |
+          set -euo pipefail
+          WORKERS=$(nproc)
+          if [ "$WORKERS" -gt 20 ]; then WORKERS=20; fi
+          export $(cat .env.tests | xargs)
+          export AP_REDIS_HOST=localhost
+          export AP_REDIS_PORT=6379
+          export AP_EDITION=ce
+          npx vitest run test/integration/ce --exclude test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts --bail 1 --passWithNoTests=false --maxWorkers="$WORKERS"
+
+      - name: Run CE execute-flow-e2e suite in parallel buckets
+        if: matrix.mode == 'ce-e2e'
+        working-directory: packages/server/api
+        run: |
+          set -euo pipefail
+          export $(cat .env.tests | xargs)
+          export AP_REDIS_HOST=localhost
+          export AP_REDIS_PORT=6379
+          export AP_EDITION=ce
+          mkdir -p /tmp/ap-e2e-cache-1 /tmp/ap-e2e-cache-2 /tmp/ap-e2e-cache-3
+          P1='executes a webhook → data mapper|installs a tar\.gz custom piece|handles concurrent flow run|executes parent → child subflow with wait-for-response$|retry-on-failure of a wait-for-response'
+          P2='delay_for|slices a >32 KB|in test step mode|call subflow|answers a failed run|answers a successful run|still waits out the timeout'
+          P3='answers an async webhook|path-keyed waitpoint|three-link approval|DELAY pause and a WEBHOOK pause|process in batches|batch inside a loop'
+          AP_CACHE_PATH=/tmp/ap-e2e-cache-1 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P1" --bail 1 --passWithNoTests=false &
+          PID1=$!
+          AP_CACHE_PATH=/tmp/ap-e2e-cache-2 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P2" --bail 1 --passWithNoTests=false &
+          PID2=$!
+          AP_CACHE_PATH=/tmp/ap-e2e-cache-3 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P3" --bail 1 --passWithNoTests=false &
+          PID3=$!
+          STATUS=0
+          wait "$PID1" || STATUS=1
+          wait "$PID2" || STATUS=1
+          wait "$PID3" || STATUS=1
+          exit "$STATUS"
 
       - name: Run integration suite
         if: matrix.mode == 'integration'
@@ -270,11 +342,7 @@ jobs:
           export AP_REDIS_HOST=localhost
           export AP_REDIS_PORT=6379
           export AP_EDITION="${{ matrix.edition }}"
-          SHARD_ARGS=""
-          if [ -n "${{ matrix.shard }}" ]; then
-            SHARD_ARGS="--shard=${{ matrix.shard }}"
-          fi
-          npx vitest run ${{ matrix.suite }} --bail 1 --passWithNoTests=false --maxWorkers="$WORKERS" $SHARD_ARGS
+          npx vitest run ${{ matrix.suite }} --bail 1 --passWithNoTests=false --maxWorkers="$WORKERS"
 
       - name: Run unit tests and check migrations
         if: matrix.mode == 'unit-migrations'
@@ -282,7 +350,7 @@ jobs:
         run: |
           set -euo pipefail
           WORKERS=$(nproc)
-          if [ "$WORKERS" -gt 20 ]; then WORKERS=20; fi
+          if [ "$WORKERS" -gt 16 ]; then WORKERS=16; fi
           npx vitest run test/unit --bail 1 --passWithNoTests=false --maxWorkers="$WORKERS" &
           PID_UNIT=$!
           npm run check-migrations &
@@ -296,7 +364,7 @@ jobs:
   # matrix runs them on PGLITE, which papers over node-postgres driver behaviour.
   tool-search-postgres:
     name: tool-search (postgres)
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     needs: changes
     if: needs.changes.outputs.all == 'true' || contains(needs.changes.outputs.packages, '"api"')
     services:
@@ -333,6 +401,18 @@ jobs:
           turbo-s3-access-key-id: ${{ secrets.TURBO_CACHE_S3_ACCESS_KEY_ID }}
           turbo-s3-secret-access-key: ${{ secrets.TURBO_CACHE_S3_SECRET_ACCESS_KEY }}
 
+      - name: Cache api incremental build
+        uses: actions/cache@v4
+        with:
+          path: |
+            packages/server/api/.tsbuildinfo
+            packages/server/api/dist
+            packages/server/worker/.tsbuildinfo
+            packages/server/worker/dist
+          key: ${{ runner.os }}-api-worker-tsc-${{ hashFiles('bun.lock', 'packages/server/api/src/**', 'packages/server/worker/src/**', 'packages/server/utils/src/**', 'packages/server/sandbox/src/**', 'packages/core/**/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-api-worker-tsc-
+
       - name: Enable pgvector extension
         run: |
           if command -v psql >/dev/null 2>&1; then
@@ -350,7 +430,11 @@ jobs:
             "
           fi
 
-      - run: npx turbo run build --filter=api --concurrency=100%
+      - name: Build api
+        run: |
+          set -euo pipefail
+          npx turbo run build --filter=api^... --concurrency=100%
+          (cd packages/server/api && npx tsc -p tsconfig.app.json --incremental --tsBuildInfoFile .tsbuildinfo)
 
       # Serial: every file migrates the one shared service DB on DataSource.initialize().
       - name: Run tool-search integration tests on Postgres
