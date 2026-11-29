@@ -218,41 +218,54 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: ce
+          - name: ce 1/2
             runner: graphide-linux-x64-32
             mode: ce-integration
             edition: ce
             suite: test/integration/ce
+            shard: "1/2"
+            e2e_filter: ""
+          - name: ce 2/2
+            runner: graphide-linux-x64-32
+            mode: ce-integration
+            edition: ce
+            suite: test/integration/ce
+            shard: "2/2"
             e2e_filter: ""
           - name: ce e2e (flows)
             runner: graphide-linux-x64-16
             mode: ce-e2e
             edition: ce
             suite: test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts
+            shard: ""
             e2e_filter: "^(?!.*still waits out the timeout).*$"
           - name: ce e2e (timeout)
             runner: graphide-linux-x64-16
             mode: ce-e2e
             edition: ce
             suite: test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts
+            shard: ""
             e2e_filter: "still waits out the timeout"
           - name: cloud
             runner: graphide-linux-x64-32
             mode: integration
             edition: cloud
             suite: test/integration/cloud
+            shard: ""
             e2e_filter: ""
           - name: ee
             runner: graphide-linux-x64-16
             mode: integration
             edition: ee
             suite: test/integration/ee
+            shard: ""
             e2e_filter: ""
           - name: unit, migrations
             runner: graphide-linux-x64-16
             mode: unit-migrations
             edition: ""
             suite: test/unit
+            shard: ""
             e2e_filter: ""
     services:
       redis:
@@ -289,12 +302,13 @@ jobs:
             packages/pieces/framework/dist
             packages/pieces/common/dist
             packages/pieces/core/*/dist
+            packages/pieces/community/*/dist
             packages/server/*/dist
             packages/server/api/.tsbuildinfo
             packages/server/worker/.tsbuildinfo
-          key: ${{ runner.os }}-api-worker-dist-v2-${{ hashFiles('bun.lock', 'packages/server/api/src/**', 'packages/server/worker/src/**', 'packages/server/utils/src/**', 'packages/server/sandbox/src/**', 'packages/server/engine/src/**', 'packages/core/**/src/**', 'packages/pieces/framework/src/**', 'packages/pieces/common/src/**', 'packages/pieces/core/**/src/**') }}
+          key: ${{ runner.os }}-api-worker-dist-v3-${{ hashFiles('bun.lock', 'packages/server/api/src/**', 'packages/server/worker/src/**', 'packages/server/utils/src/**', 'packages/server/sandbox/src/**', 'packages/server/engine/src/**', 'packages/core/**/src/**', 'packages/pieces/framework/src/**', 'packages/pieces/common/src/**', 'packages/pieces/core/**/src/**', 'packages/pieces/community/facebook-leads/src/**', 'packages/pieces/community/intercom/src/**', 'packages/pieces/community/microsoft-teams-bot/src/**', 'packages/pieces/community/slack/src/**', 'packages/pieces/community/square/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-api-worker-dist-v2-
+            ${{ runner.os }}-api-worker-dist-v3-
 
       - name: Build api and worker
         run: |
@@ -323,7 +337,7 @@ jobs:
           export AP_REDIS_PORT=6379
           export AP_EDITION=ce
           mapfile -t TEST_FILES < <(find test/integration/ce -name '*.test.ts' ! -name 'execute-flow-e2e.test.ts' | sort)
-          npx vitest run "${TEST_FILES[@]}" --bail 1 --passWithNoTests=false --maxWorkers="$WORKERS"
+          npx vitest run "${TEST_FILES[@]}" --shard="${{ matrix.shard }}" --bail 1 --passWithNoTests=false --maxWorkers="$WORKERS"
 
       - name: Run CE execute-flow-e2e shard
         if: matrix.mode == 'ce-e2e'
@@ -418,12 +432,13 @@ jobs:
             packages/pieces/framework/dist
             packages/pieces/common/dist
             packages/pieces/core/*/dist
+            packages/pieces/community/*/dist
             packages/server/*/dist
             packages/server/api/.tsbuildinfo
             packages/server/worker/.tsbuildinfo
-          key: ${{ runner.os }}-api-worker-dist-v2-${{ hashFiles('bun.lock', 'packages/server/api/src/**', 'packages/server/worker/src/**', 'packages/server/utils/src/**', 'packages/server/sandbox/src/**', 'packages/server/engine/src/**', 'packages/core/**/src/**', 'packages/pieces/framework/src/**', 'packages/pieces/common/src/**', 'packages/pieces/core/**/src/**') }}
+          key: ${{ runner.os }}-api-worker-dist-v3-${{ hashFiles('bun.lock', 'packages/server/api/src/**', 'packages/server/worker/src/**', 'packages/server/utils/src/**', 'packages/server/sandbox/src/**', 'packages/server/engine/src/**', 'packages/core/**/src/**', 'packages/pieces/framework/src/**', 'packages/pieces/common/src/**', 'packages/pieces/core/**/src/**', 'packages/pieces/community/facebook-leads/src/**', 'packages/pieces/community/intercom/src/**', 'packages/pieces/community/microsoft-teams-bot/src/**', 'packages/pieces/community/slack/src/**', 'packages/pieces/community/square/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-api-worker-dist-v2-
+            ${{ runner.os }}-api-worker-dist-v3-
 
       - name: Enable pgvector extension
         run: |
@@ -446,9 +461,16 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ steps.api-build-cache.outputs.cache-hit }}" != "true" ]; then
-            npx turbo run build --filter=api^... --concurrency=100%
+            npx turbo run build --filter=api^... --filter=worker^... --concurrency=100%
           fi
-          (cd packages/server/api && npx tsc -p tsconfig.app.json --incremental --tsBuildInfoFile .tsbuildinfo)
+          (cd packages/server/api && npx tsc -p tsconfig.app.json --incremental --tsBuildInfoFile .tsbuildinfo) &
+          PID_API=$!
+          (cd packages/server/worker && npx tsc -p tsconfig.lib.json --incremental --tsBuildInfoFile .tsbuildinfo) &
+          PID_WORKER=$!
+          STATUS=0
+          wait "$PID_API" || STATUS=1
+          wait "$PID_WORKER" || STATUS=1
+          exit "$STATUS"
 
       # Serial: every file migrates the one shared service DB on DataSource.initialize().
       - name: Run tool-search integration tests on Postgres
