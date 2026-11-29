@@ -21,7 +21,7 @@ env:
 
 jobs:
   changes:
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-32
     outputs:
       packages: ${{ steps.affected.outputs.packages }}
       all: ${{ steps.affected.outputs.all }}
@@ -224,7 +224,7 @@ jobs:
             edition: ce
             suite: test/integration/ce
           - name: ce e2e
-            runner: graphide-linux-x64-16
+            runner: graphide-linux-x64-32
             mode: ce-e2e
             edition: ce
             suite: test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts
@@ -269,21 +269,28 @@ jobs:
           turbo-s3-secret-access-key: ${{ secrets.TURBO_CACHE_S3_SECRET_ACCESS_KEY }}
 
       - name: Cache api and worker incremental build
+        id: api-build-cache
         uses: actions/cache@v4
         with:
           path: |
+            dist/packages/engine
+            packages/core/*/dist
+            packages/pieces/framework/dist
+            packages/pieces/common/dist
+            packages/pieces/core/*/dist
+            packages/server/*/dist
             packages/server/api/.tsbuildinfo
-            packages/server/api/dist
             packages/server/worker/.tsbuildinfo
-            packages/server/worker/dist
-          key: ${{ runner.os }}-api-worker-tsc-${{ hashFiles('bun.lock', 'packages/server/api/src/**', 'packages/server/worker/src/**', 'packages/server/utils/src/**', 'packages/server/sandbox/src/**', 'packages/core/**/src/**') }}
+          key: ${{ runner.os }}-api-worker-dist-v2-${{ hashFiles('bun.lock', 'packages/server/api/src/**', 'packages/server/worker/src/**', 'packages/server/utils/src/**', 'packages/server/sandbox/src/**', 'packages/server/engine/src/**', 'packages/core/**/src/**', 'packages/pieces/framework/src/**', 'packages/pieces/common/src/**', 'packages/pieces/core/**/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-api-worker-tsc-
+            ${{ runner.os }}-api-worker-dist-v2-
 
       - name: Build api and worker
         run: |
           set -euo pipefail
-          npx turbo run build --filter=api^... --filter=worker^... --concurrency=100%
+          if [ "${{ steps.api-build-cache.outputs.cache-hit }}" != "true" ]; then
+            npx turbo run build --filter=api^... --filter=worker^... --concurrency=100%
+          fi
           (cd packages/server/api && npx tsc -p tsconfig.app.json --incremental --tsBuildInfoFile .tsbuildinfo) &
           PID_API=$!
           (cd packages/server/worker && npx tsc -p tsconfig.lib.json --incremental --tsBuildInfoFile .tsbuildinfo) &
@@ -304,7 +311,8 @@ jobs:
           export AP_REDIS_HOST=localhost
           export AP_REDIS_PORT=6379
           export AP_EDITION=ce
-          npx vitest run test/integration/ce --exclude test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts --bail 1 --passWithNoTests=false --maxWorkers="$WORKERS"
+          mapfile -t TEST_FILES < <(find test/integration/ce -name '*.test.ts' ! -name 'execute-flow-e2e.test.ts' | sort)
+          npx vitest run "${TEST_FILES[@]}" --bail 1 --passWithNoTests=false --maxWorkers="$WORKERS"
 
       - name: Run CE execute-flow-e2e suite in parallel buckets
         if: matrix.mode == 'ce-e2e'
@@ -315,20 +323,24 @@ jobs:
           export AP_REDIS_HOST=localhost
           export AP_REDIS_PORT=6379
           export AP_EDITION=ce
-          mkdir -p /tmp/ap-e2e-cache-1 /tmp/ap-e2e-cache-2 /tmp/ap-e2e-cache-3
+          mkdir -p /tmp/ap-e2e-cache-1 /tmp/ap-e2e-cache-2 /tmp/ap-e2e-cache-3 /tmp/ap-e2e-cache-4
           P1='executes a webhook → data mapper|installs a tar\.gz custom piece|handles concurrent flow run|executes parent → child subflow with wait-for-response$|retry-on-failure of a wait-for-response'
-          P2='delay_for|slices a >32 KB|in test step mode|call subflow|answers a failed run|answers a successful run|still waits out the timeout'
+          P2='delay_for|slices a >32 KB|in test step mode|call subflow|answers a failed run|answers a successful run'
           P3='answers an async webhook|path-keyed waitpoint|three-link approval|DELAY pause and a WEBHOOK pause|process in batches|batch inside a loop'
+          P4='still waits out the timeout'
           AP_CACHE_PATH=/tmp/ap-e2e-cache-1 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P1" --bail 1 --passWithNoTests=false &
           PID1=$!
           AP_CACHE_PATH=/tmp/ap-e2e-cache-2 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P2" --bail 1 --passWithNoTests=false &
           PID2=$!
           AP_CACHE_PATH=/tmp/ap-e2e-cache-3 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P3" --bail 1 --passWithNoTests=false &
           PID3=$!
+          AP_CACHE_PATH=/tmp/ap-e2e-cache-4 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P4" --bail 1 --passWithNoTests=false &
+          PID4=$!
           STATUS=0
           wait "$PID1" || STATUS=1
           wait "$PID2" || STATUS=1
           wait "$PID3" || STATUS=1
+          wait "$PID4" || STATUS=1
           exit "$STATUS"
 
       - name: Run integration suite
@@ -402,16 +414,21 @@ jobs:
           turbo-s3-secret-access-key: ${{ secrets.TURBO_CACHE_S3_SECRET_ACCESS_KEY }}
 
       - name: Cache api incremental build
+        id: api-build-cache
         uses: actions/cache@v4
         with:
           path: |
+            dist/packages/engine
+            packages/core/*/dist
+            packages/pieces/framework/dist
+            packages/pieces/common/dist
+            packages/pieces/core/*/dist
+            packages/server/*/dist
             packages/server/api/.tsbuildinfo
-            packages/server/api/dist
             packages/server/worker/.tsbuildinfo
-            packages/server/worker/dist
-          key: ${{ runner.os }}-api-worker-tsc-${{ hashFiles('bun.lock', 'packages/server/api/src/**', 'packages/server/worker/src/**', 'packages/server/utils/src/**', 'packages/server/sandbox/src/**', 'packages/core/**/src/**') }}
+          key: ${{ runner.os }}-api-worker-dist-v2-${{ hashFiles('bun.lock', 'packages/server/api/src/**', 'packages/server/worker/src/**', 'packages/server/utils/src/**', 'packages/server/sandbox/src/**', 'packages/server/engine/src/**', 'packages/core/**/src/**', 'packages/pieces/framework/src/**', 'packages/pieces/common/src/**', 'packages/pieces/core/**/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-api-worker-tsc-
+            ${{ runner.os }}-api-worker-dist-v2-
 
       - name: Enable pgvector extension
         run: |
@@ -433,7 +450,9 @@ jobs:
       - name: Build api
         run: |
           set -euo pipefail
-          npx turbo run build --filter=api^... --concurrency=100%
+          if [ "${{ steps.api-build-cache.outputs.cache-hit }}" != "true" ]; then
+            npx turbo run build --filter=api^... --concurrency=100%
+          fi
           (cd packages/server/api && npx tsc -p tsconfig.app.json --incremental --tsBuildInfoFile .tsbuildinfo)
 
       # Serial: every file migrates the one shared service DB on DataSource.initialize().
