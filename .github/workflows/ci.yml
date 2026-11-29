@@ -223,26 +223,37 @@ jobs:
             mode: ce-integration
             edition: ce
             suite: test/integration/ce
-          - name: ce e2e
-            runner: graphide-linux-x64-32
+            e2e_filter: ""
+          - name: ce e2e (flows)
+            runner: graphide-linux-x64-16
             mode: ce-e2e
             edition: ce
             suite: test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts
+            e2e_filter: "^(?!.*still waits out the timeout).*$"
+          - name: ce e2e (timeout)
+            runner: graphide-linux-x64-16
+            mode: ce-e2e
+            edition: ce
+            suite: test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts
+            e2e_filter: "still waits out the timeout"
           - name: cloud
             runner: graphide-linux-x64-32
             mode: integration
             edition: cloud
             suite: test/integration/cloud
+            e2e_filter: ""
           - name: ee
             runner: graphide-linux-x64-16
             mode: integration
             edition: ee
             suite: test/integration/ee
+            e2e_filter: ""
           - name: unit, migrations
             runner: graphide-linux-x64-16
             mode: unit-migrations
             edition: ""
             suite: test/unit
+            e2e_filter: ""
     services:
       redis:
         image: redis:7-alpine
@@ -306,7 +317,7 @@ jobs:
         run: |
           set -euo pipefail
           WORKERS=$(nproc)
-          if [ "$WORKERS" -gt 20 ]; then WORKERS=20; fi
+          if [ "$WORKERS" -gt 24 ]; then WORKERS=24; fi
           export $(cat .env.tests | xargs)
           export AP_REDIS_HOST=localhost
           export AP_REDIS_PORT=6379
@@ -314,34 +325,18 @@ jobs:
           mapfile -t TEST_FILES < <(find test/integration/ce -name '*.test.ts' ! -name 'execute-flow-e2e.test.ts' | sort)
           npx vitest run "${TEST_FILES[@]}" --bail 1 --passWithNoTests=false --maxWorkers="$WORKERS"
 
-      - name: Run CE execute-flow-e2e suite in parallel buckets
+      - name: Run CE execute-flow-e2e shard
         if: matrix.mode == 'ce-e2e'
         working-directory: packages/server/api
+        env:
+          E2E_FILTER: ${{ matrix.e2e_filter }}
         run: |
           set -euo pipefail
           export $(cat .env.tests | xargs)
           export AP_REDIS_HOST=localhost
           export AP_REDIS_PORT=6379
           export AP_EDITION=ce
-          mkdir -p /tmp/ap-e2e-cache-1 /tmp/ap-e2e-cache-2 /tmp/ap-e2e-cache-3 /tmp/ap-e2e-cache-4
-          P1='executes a webhook → data mapper|installs a tar\.gz custom piece|handles concurrent flow run|executes parent → child subflow with wait-for-response$|retry-on-failure of a wait-for-response'
-          P2='delay_for|slices a >32 KB|in test step mode|call subflow|answers a failed run|answers a successful run'
-          P3='answers an async webhook|path-keyed waitpoint|three-link approval|DELAY pause and a WEBHOOK pause|process in batches|batch inside a loop'
-          P4='still waits out the timeout'
-          AP_CACHE_PATH=/tmp/ap-e2e-cache-1 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P1" --bail 1 --passWithNoTests=false &
-          PID1=$!
-          AP_CACHE_PATH=/tmp/ap-e2e-cache-2 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P2" --bail 1 --passWithNoTests=false &
-          PID2=$!
-          AP_CACHE_PATH=/tmp/ap-e2e-cache-3 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P3" --bail 1 --passWithNoTests=false &
-          PID3=$!
-          AP_CACHE_PATH=/tmp/ap-e2e-cache-4 npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$P4" --bail 1 --passWithNoTests=false &
-          PID4=$!
-          STATUS=0
-          wait "$PID1" || STATUS=1
-          wait "$PID2" || STATUS=1
-          wait "$PID3" || STATUS=1
-          wait "$PID4" || STATUS=1
-          exit "$STATUS"
+          npx vitest run test/integration/ce/flows/flow-run/execute-flow-e2e.test.ts -t "$E2E_FILTER" --bail 1 --passWithNoTests=false
 
       - name: Run integration suite
         if: matrix.mode == 'integration'
