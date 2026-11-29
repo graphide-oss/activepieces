@@ -4,16 +4,20 @@ description: Node, bun, workspace dependencies and the turbo remote cache. Share
 inputs:
   turbo-s3-bucket:
     description: S3 bucket for the turbo remote cache
-    required: true
+    required: false
+    default: ''
   turbo-s3-endpoint:
     description: S3 endpoint for the turbo remote cache
-    required: true
+    required: false
+    default: ''
   turbo-s3-access-key-id:
     description: S3 access key id for the turbo remote cache
-    required: true
+    required: false
+    default: ''
   turbo-s3-secret-access-key:
     description: S3 secret access key for the turbo remote cache
-    required: true
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -44,6 +48,7 @@ runs:
       shell: bash
 
     - name: Turbo Cache
+      if: inputs.turbo-s3-bucket != ''
       uses: rharkor/caching-for-turbo@v2.4.2
       with:
         provider: s3

@@ -7,6 +7,7 @@ on:
 
 jobs:
   sync:
+    if: github.repository == 'activepieces/activepieces'
     name: Update BetterStack Playwright monitor
     runs-on: ubuntu-latest
     steps:
